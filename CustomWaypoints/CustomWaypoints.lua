@@ -1179,6 +1179,68 @@ local function WalkCostSeconds(wx1, wy1, wx2, wy2)
     return WorldToYards(d) / yardsPerSecond
 end
 
+function CW.FlyingCostSeconds(wx1, wy1, wx2, wy2)
+    local baseSpeed = (STATE.db and STATE.db.walkYardsPerSecond) or 7
+    if baseSpeed <= 0 then baseSpeed = 7 end
+
+    -- WotLK epic flying is 280% movement speed.
+    local flyingYardsPerSecond = baseSpeed * 2.8
+    local d = Dist(wx1, wy1, wx2, wy2)
+    if not d then
+        return huge
+    end
+    return WorldToYards(d) / flyingYardsPerSecond
+end
+
+function CW.GetDirectFlyingRegionId(pt)
+    if not pt or not pt.maI then return nil end
+
+    local maI = tonumber(pt.maI)
+    if not maI then return nil end
+
+    -- Carbonite map ids in this addon are bucketed by expansion area.
+    -- Keep this deliberately narrow for the first routing fix:
+    -- 3xxx = Outland, 4xxx = Northrend. Do not enable old-world flying.
+    local region = math.floor(maI / 1000)
+    if region ~= 3 and region ~= 4 then
+        return nil
+    end
+
+    -- Dalaran / Underbelly are special no-fly/subzone maps in this routing layer.
+    local name = lower(tostring(pt.mapName or pt.zoneText or pt.subZoneText or pt.userName or ""))
+    if string.find(name, "dalaran", 1, true) or string.find(name, "underbelly", 1, true) then
+        return nil
+    end
+
+    return region
+end
+
+function CW.IsDirectFlyingLegAllowed(startPoint, destPoint)
+    if not (STATE.db and STATE.db.hasFlyingMount) then
+        return false
+    end
+
+    if not (startPoint and destPoint and startPoint.maI and destPoint.maI) then
+        return false
+    end
+
+    -- Scope this first pass to cross-map legs only. Same-map behavior stays unchanged.
+    if tonumber(startPoint.maI) == tonumber(destPoint.maI) then
+        return false
+    end
+
+    local startRegion = CW.GetDirectFlyingRegionId(startPoint)
+    local destRegion = CW.GetDirectFlyingRegionId(destPoint)
+    return startRegion and destRegion and startRegion == destRegion
+end
+
+function CW.DirectTravelCostSeconds(startPoint, destPoint)
+    if CW.IsDirectFlyingLegAllowed(startPoint, destPoint) then
+        return CW.FlyingCostSeconds(startPoint.wx, startPoint.wy, destPoint.wx, destPoint.wy)
+    end
+    return WalkCostSeconds(startPoint.wx, startPoint.wy, destPoint.wx, destPoint.wy)
+end
+
 local function IsRealTransportType(edgeType)
     return edgeType and STRAIGHT_EDGE_TYPES[edgeType] or false
 end
@@ -2399,7 +2461,7 @@ local function BuildTransportLeg(startPoint, destPoint)
 end
 
 local function BuildDirectFallbackLeg(startPoint, destPoint, why, crossContinent)
-    local directCost = WalkCostSeconds(startPoint.wx, startPoint.wy, destPoint.wx, destPoint.wy)
+    local directCost = CW.DirectTravelCostSeconds(startPoint, destPoint)
     dbg("using explicit fallback target: " .. tostring(why))
     return {
         totalCost = directCost,
@@ -2441,7 +2503,8 @@ local function BuildRouteLeg(startPoint, destPoint)
     local map = GetMap()
     if not map then return nil, "no-map" end
 
-    local directCost = WalkCostSeconds(startPoint.wx, startPoint.wy, destPoint.wx, destPoint.wy)
+    local directCost = CW.DirectTravelCostSeconds(startPoint, destPoint)
+    local directFlyingAllowed = CW.IsDirectFlyingLegAllowed(startPoint, destPoint)
     if IsPlayerOnTaxi() and destPoint and destPoint.cwTaxiInjected then
         local directTaxiCost = WalkCostSeconds(startPoint.wx, startPoint.wy, destPoint.wx, destPoint.wy)
         return {
@@ -2502,7 +2565,7 @@ local function BuildRouteLeg(startPoint, destPoint)
                 zy = destPoint.zy,
                 mapName = destPoint.mapName,
                 edgeType = "walk",
-                label = startPoint.maI ~= destPoint.maI and "Direct destination" or "Walk",
+                label = directFlyingAllowed and "Direct flight" or (startPoint.maI ~= destPoint.maI and "Direct destination" or "Walk"),
                 cost = directCost,
                 forceStraight = startPoint.maI ~= destPoint.maI,
             }
@@ -2519,6 +2582,14 @@ local function BuildRouteLeg(startPoint, destPoint)
                     return route
                 end
                 return directLeg
+            end
+
+            if directFlyingAllowed then
+                local routeCost = tonumber(route.totalCost) or huge
+                if directCost <= routeCost then
+                    dbg(format("direct flying chosen over graph route: direct=%.1fs graph=%.1fs", directCost, routeCost))
+                    return directLeg
+                end
             end
 
             return route
